@@ -94,10 +94,10 @@ externally — see Requirements.
 
 - macOS (tested on Apple Silicon) or Windows or Linux
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/) (to run from source)
-- MoAI-ADK CLI — **optional**: the app detects the installed version and,
-  if it is missing or outdated, offers to install/update it automatically
-  using the official installer (curl script on macOS/Linux, PowerShell on
-  Windows) before running the setup.
+- MoAI-ADK CLI v3 — **optional**: the app detects the installed version and,
+  if it is outdated, shows an **Update moai-adk** button; if it is missing, it
+  offers to install it before running the setup (official v3 installer: curl
+  script on macOS/Linux, PowerShell on Windows).
 
 ## Run from source
 
