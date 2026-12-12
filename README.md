@@ -52,10 +52,12 @@ tools also read `AGENTS.md` natively, which the setup already maintains.
 
 ### Auto install/update of moai-adk
 
-The app checks the installed moai-adk version against the latest GitHub
-release. If it is missing or outdated, running setup offers to install or
-update it via the official installer (curl script on macOS/Linux, PowerShell
-on Windows) before continuing.
+The app checks the installed moai-adk version against the latest **v3**
+release on GitHub (v4, the Rust edition, is a different generation this
+setupter does not support and is never offered). If it is outdated, an
+**Update moai-adk** button appears; if it is missing, running setup offers to
+install it. Both use the official v3 installer (curl script on macOS/Linux,
+PowerShell on Windows) pinned to the v3.1.2 tag.
 
 ![Install prompt](docs/screenshot-install.png)
 

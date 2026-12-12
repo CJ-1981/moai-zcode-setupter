@@ -152,11 +152,16 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         kind, moai_version = find_moai()
-        moai_label = f" | moai-adk: {moai_version}" if moai_version else " | moai-adk: not found"
+        if kind == "v4":
+            moai_label = f" | moai-adk: {moai_version} (v4)"
+        else:
+            moai_label = f" | moai-adk: {moai_version}" if moai_version else " | moai-adk: not found"
         self.setWindowTitle(f"MoAI-ADK → ZCode Setupter v{SETUPTER_VERSION}{moai_label}")
 
         self.status_label = QLabel(f"moai-adk installed: {moai_version or 'not found'} | latest: checking ...")
         self.latest_version: str | None = None
+        self.app_latest = "unknown"
+        self.pending_setup_target: str | None = None
         self.latest_worker = LatestVersionWorker()
         self.latest_worker.got_latest.connect(self.on_latest)
         self.latest_worker.start()
@@ -205,9 +210,13 @@ class MainWindow(QMainWindow):
         self.run_btn.clicked.connect(self.run_setup)
         self.clean_btn = QPushButton("Clean / remove moai files ...")
         self.clean_btn.clicked.connect(self.run_clean)
+        self.update_btn = QPushButton("Update moai-adk")
+        self.update_btn.clicked.connect(self.run_update)
+        self.update_btn.setVisible(False)
         self.suspend_btn = QPushButton("Suspend moai in Claude Code")
         self.suspend_btn.clicked.connect(self.toggle_suspend)
         buttons.addWidget(self.run_btn, stretch=1)
+        buttons.addWidget(self.update_btn)
         buttons.addWidget(self.clean_btn)
         buttons.addWidget(self.suspend_btn)
         layout.addLayout(buttons)
@@ -229,14 +238,17 @@ class MainWindow(QMainWindow):
     def on_latest(self, latest: str, app_latest: str) -> None:
         self.latest_version = None if latest == "unknown" else latest
         kind, installed = find_moai()
-        app_line = f" | app: v{SETUPTER_VERSION}"
+        self.app_latest = app_latest
+        self._refresh_status()
+        update_to = self._moai_update_available()
+        self.update_btn.setVisible(update_to is not None)
+        if update_to is not None:
+            self.update_btn.setText(f"Update moai-adk → v{update_to}")
+            self.log.appendPlainText(
+                f"moai-adk update available: {update_to} (installed: "
+                f"{find_moai()[1] or 'not found'})."
+            )
         if app_latest not in ("unknown", SETUPTER_VERSION):
-            app_line += f" (v{app_latest} available)"
-        self.status_label.setText(
-            f"moai-adk installed: {installed or 'not found'} | latest: {latest}"
-            f"{app_line}"
-        )
-        if "available" in app_line:
             self.log.appendPlainText(
                 f"Setupter update available: v{app_latest} (this app is v{SETUPTER_VERSION})."
             )
@@ -255,10 +267,61 @@ class MainWindow(QMainWindow):
                 for w in report.warnings:
                     self.log.appendPlainText(f"WARNING: {w}")
 
+    def _refresh_status(self) -> None:
+        self.status_label.setText(
+            f"moai-adk installed: {self._installed_text()}"
+            f" | latest: {self.latest_version or 'unknown'}{self._app_line()}"
+        )
+        self.update_btn.setVisible(self._moai_update_available() is not None)
+
+    def _installed_text(self) -> str:
+        kind, version = find_moai()
+        if kind == "v4":
+            return f"{version} (v4; this setupter needs v3)"
+        return version or "not found"
+
+    def _app_line(self) -> str:
+        app_line = f" | app: v{SETUPTER_VERSION}"
+        if self.app_latest not in ("unknown", SETUPTER_VERSION):
+            app_line += f" (v{self.app_latest} available)"
+        return app_line
+
+    def _moai_update_available(self) -> str | None:
+        """Latest version if a v3 moai-adk older than it is installed, else None."""
+        kind, installed, _path = _locate_moai()
+        if kind == "v3" and self.latest_version and \
+                _version_tuple(installed) < _version_tuple(self.latest_version):
+            return self.latest_version
+        return None
+
+    def run_update(self) -> None:
+        update_to = self._moai_update_available()
+        if update_to is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Update moai-adk?",
+            f"Update moai-adk to v{update_to} now using the official installer "
+            "(requires internet)?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.log.appendPlainText(f"=== Updating moai-adk to v{update_to} ===")
+        self.run_btn.setEnabled(False)
+        self.clean_btn.setEnabled(False)
+        self.update_btn.setEnabled(False)
+        self.pending_setup_target = None
+        self.install_worker = InstallWorker()
+        self.install_worker.finished_report.connect(self.on_installed)
+        self.install_worker.failed.connect(self.on_install_fail)
+        self.install_worker.start()
+
     def _moai_needs_install(self) -> tuple[bool, str]:
         """(needs_install, reason) — v3 binary missing or older than latest."""
         kind, installed, _path = _locate_moai()
         if kind != "v3":
+            if kind == "v4":
+                return True, f"only moai-adk v4 ({installed}) was found; this setupter needs v3"
             return True, "moai-adk is not installed (or only a legacy version was found)"
         if self.latest_version and _version_tuple(installed) < _version_tuple(self.latest_version):
             return True, f"installed {installed} is older than latest {self.latest_version}"
@@ -314,12 +377,12 @@ class MainWindow(QMainWindow):
             self.log.appendPlainText(line)
         for w in report.warnings:
             self.log.appendPlainText(f"WARNING: {w}")
-        kind, installed = find_moai()
-        self.status_label.setText(
-            f"moai-adk installed: {installed or 'not found'} | latest: {self.latest_version or 'unknown'}"
-        )
+        self._refresh_status()
         self.log.appendPlainText("=== moai-adk install/update finished. ===")
         self.install_worker = None
+        self.run_btn.setEnabled(True)
+        self.clean_btn.setEnabled(True)
+        self.update_btn.setEnabled(True)
         target = getattr(self, "pending_setup_target", None)
         if target:
             self.pending_setup_target = None
@@ -329,6 +392,7 @@ class MainWindow(QMainWindow):
         self.log.appendPlainText(f"moai-adk INSTALL FAILED: {msg}\n")
         self.run_btn.setEnabled(True)
         self.clean_btn.setEnabled(True)
+        self.update_btn.setEnabled(True)
         self.install_worker = None
 
     def _start_setup(self, target: str) -> None:

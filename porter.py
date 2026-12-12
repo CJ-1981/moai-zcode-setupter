@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 LEGACY_MOAI_BIN = os.path.expanduser("~/.local/bin/moai-adk")
 CLONE_CACHE = os.path.expanduser("~/.moai-zcode-setupter/moai-adk-src")
 MOAI_REPO = "https://github.com/modu-ai/moai-adk.git"
-SETUPTER_VERSION = "0.6.1"
+SETUPTER_VERSION = "0.6.2"
 
 # Title of the 0.34-era CLAUDE.md; used to detect a legacy file that v3 init
 # preserved instead of replacing.
@@ -61,7 +61,7 @@ def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
 
 def find_moai() -> tuple[str | None, str]:
-    """Return (kind, version): kind in {"v3", "legacy", None}.
+    """Return (kind, version): kind in {"v3", "v4", "legacy", None}.
 
     Explicit ~/.local/bin paths are checked because GUI apps launched from
     Finder get a minimal PATH that doesn't include it.
@@ -71,34 +71,42 @@ def find_moai() -> tuple[str | None, str]:
 
 
 def _locate_moai() -> tuple[str | None, str, str | None]:
-    """Return (kind, version, binary path)."""
+    """Return (kind, version, binary path); kind in {"v3", "v4", "legacy", None}.
+
+    v4 (the Rust edition) is only reported when nothing usable comes after it:
+    this setupter cannot drive it (no `moai init`, another skill layout).
+    """
     moai_candidates = [shutil.which("moai"), os.path.expanduser("~/.local/bin/moai")]
     if os.name == "nt":
         moai_candidates += [
             os.path.expandvars(r"%LOCALAPPDATA%\Programs\moai\moai.exe"),
             os.path.expanduser("~/.local/bin/moai.exe"),
         ]
-    candidates = {
-        "moai": moai_candidates,
-        "moai-adk": [shutil.which("moai-adk"), LEGACY_MOAI_BIN],
-    }
-    for name, paths in candidates.items():
-        path = next((p for p in paths if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
-        if not path:
+    candidates = [
+        ("moai", p) for p in moai_candidates
+    ] + [("moai-adk", p) for p in (shutil.which("moai-adk"), LEGACY_MOAI_BIN)]
+    v4: tuple[str, str] | None = None
+    for name, path in candidates:
+        if not (path and os.path.isfile(path) and os.access(path, os.X_OK)):
             continue
         try:
             proc = _run([path, "--version"])
         except Exception:
             continue
-        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", proc.stdout + proc.stderr)
+        out = proc.stdout + proc.stderr
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", out)
         if not m:
             continue
         major = int(m.group(1).split(".")[0])
         version = m.group(1)
-        if major >= 2:
+        if "(rust)" in out:
+            v4 = v4 or (version, path)
+        elif major >= 2:
             return "v3", version, path
-        if name == "moai-adk":
+        elif name == "moai-adk":
             return "legacy", version, path
+    if v4:
+        return "v4", v4[0], v4[1]
     return None, "", None
 
 
@@ -106,7 +114,23 @@ def _version_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(p) for p in re.findall(r"\d+", v)[:3])
 
 
+def _tag_version(tag: str) -> str | None:
+    """Bare version from a release tag ('moai-adk-v4.2.0' / 'v0.6.1' -> '4.2.0' / '0.6.1')."""
+    m = re.search(r"v?(\d+\.\d+(?:\.\d+)?)\s*$", tag.strip())
+    return m.group(1) if m else None
+
 SETUPTER_REPO = "CJ-1981/moai-zcode-setupter"
+MOAI_REPO_SLUG = "modu-ai/moai-adk"
+MOAI_RAW_BASE = f"https://raw.githubusercontent.com/{MOAI_REPO_SLUG}"
+
+# v3 is the generation this setupter works with: v4 (the Rust edition) has no
+# `moai init` and ships one `moai` skill instead of the moai-* skill folders.
+# v3 releases are plain `v3.x` tags, but /releases/latest and the installer
+# served at adk.mo.ai.kr can name v4 — so both the version check and the
+# installer are pinned to the v3 line. MOAI_V3_TAG is the tag whose installer
+# script and templates (the clone fallback) are used.
+MOAI_V3_TAG = "v3.1.2"
+_V3_TAG_RE = re.compile(r"^v3\.\d+(?:\.\d+)?$")
 
 
 def get_latest_setupter_version() -> str | None:
@@ -121,7 +145,7 @@ def get_latest_setupter_version() -> str | None:
             tag = json.load(resp).get("tag_name", "")
     except Exception:
         return None
-    return tag.lstrip("v") or None
+    return m.group(1) if m else None
 
 
 def download_setupter_update(report: SetupReport) -> str | None:
@@ -159,36 +183,66 @@ def download_setupter_update(report: SetupReport) -> str | None:
 
 
 def get_latest_moai_version() -> str | None:
-    """Latest moai-adk release tag from the GitHub API (None if unreachable)."""
+    """Newest stable v3.x moai-adk release (None if unreachable).
+
+    Read from the release list: /releases/latest can name a v4 release.
+    """
     import json
     import urllib.request
 
-    url = "https://api.github.com/repos/modu-ai/moai-adk/releases/latest"
-    req = urllib.request.Request(url, headers={"User-Agent": "moai-zcode-setupter"})
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{MOAI_REPO_SLUG}/releases?per_page=30",
+        headers={"User-Agent": "moai-zcode-setupter"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            tag = json.load(resp).get("tag_name", "")
+            releases = json.load(resp)
     except Exception:
         return None
-    return tag.lstrip("v") or None
+    tags = [
+        r.get("tag_name", "") for r in releases
+        if _V3_TAG_RE.match(r.get("tag_name", ""))
+        and not r.get("draft") and not r.get("prerelease")
+    ]
+    if not tags:
+        return None
+    return max(tags, key=_version_tuple).lstrip("v")
 
 
-def moai_install_cmd() -> list[str]:
-    """Cross-platform official installer command."""
+def moai_install_cmd(version: str) -> list[str]:
+    """Command that runs the v3 installer (from the pinned tag) for `version`.
+
+    On Windows the script is saved first: a piped `irm | iex` gets no
+    arguments, and without --version the v3 installer resolves v4 as latest.
+    """
     if os.name == "nt":
+        import tempfile
+        import urllib.request
+
+        url = f"{MOAI_RAW_BASE}/{MOAI_V3_TAG}/install.ps1"
+        req = urllib.request.Request(url, headers={"User-Agent": "moai-zcode-setupter"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            script = resp.read()
+        fd, path = tempfile.mkstemp(suffix=".ps1")
+        with os.fdopen(fd, "wb") as f:
+            f.write(script)
         return [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-            "irm https://adk.moai.kr/install.ps1 | iex",
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", path, "--version", version,
         ]
-    return ["bash", "-c", "curl -fsSL https://adk.mo.ai.kr/install.sh | bash"]
+    return [
+        "bash", "-c",
+        f"curl -fsSL {MOAI_RAW_BASE}/{MOAI_V3_TAG}/install.sh | bash -s -- --version {version}",
+    ]
 
 
 def install_or_update_moai(report: SetupReport) -> bool:
-    """Run the official moai-adk installer. Returns True on success."""
+    """Run the v3 moai-adk installer. Returns True on success."""
+    version = get_latest_moai_version() or MOAI_V3_TAG.lstrip("v")
     before = _locate_moai()[1]
-    report.log(f"Running moai-adk installer (currently: {before or 'not installed'}) ...")
+    report.log(f"Installing moai-adk v3 ({version}; currently: {before or 'not installed'}) ...")
     try:
-        proc = _run(moai_install_cmd(), timeout=600)
+        proc = _run(moai_install_cmd(version), timeout=600)
     except Exception as exc:
         report.warnings.append(f"Installer failed to run: {exc}")
         return False
@@ -207,19 +261,25 @@ def install_or_update_moai(report: SetupReport) -> bool:
 
 
 def ensure_clone(report: SetupReport) -> str | None:
-    """Shallow-clone (or refresh) the moai-adk repo as a template source."""
+    """Shallow-clone (or refresh) the moai-adk repo at the pinned v3 tag as a
+    template source (main holds v4, whose layout this setupter cannot port)."""
     marker = os.path.join(CLONE_CACHE, ".git")
     if os.path.isdir(marker):
-        report.log(f"Refreshing cached clone at {CLONE_CACHE} ...")
-        proc = _run(["git", "-C", CLONE_CACHE, "fetch", "--depth", "1", "origin", "main"])
+        report.log(f"Refreshing cached clone at {CLONE_CACHE} ({MOAI_V3_TAG}) ...")
+        proc = _run([
+            "git", "-C", CLONE_CACHE, "fetch", "-q", "--depth", "1",
+            "origin", f"refs/tags/{MOAI_V3_TAG}:refs/tags/{MOAI_V3_TAG}",
+        ])
         if proc.returncode == 0:
-            _run(["git", "-C", CLONE_CACHE, "reset", "-q", "--hard", "FETCH_HEAD"])
+            _run(["git", "-C", CLONE_CACHE, "reset", "-q", "--hard", MOAI_V3_TAG])
             return CLONE_CACHE
         report.warnings.append("Could not refresh clone; using existing copy.")
         return CLONE_CACHE
     os.makedirs(os.path.dirname(CLONE_CACHE), exist_ok=True)
-    report.log(f"Cloning {MOAI_REPO} (shallow) ...")
-    proc = _run(["git", "clone", "--depth", "1", MOAI_REPO, CLONE_CACHE], timeout=300)
+    report.log(f"Cloning {MOAI_REPO} at {MOAI_V3_TAG} (shallow) ...")
+    proc = _run(
+        ["git", "clone", "-q", "--depth", "1", "--branch", MOAI_V3_TAG, MOAI_REPO, CLONE_CACHE],
+        timeout=300)
     if proc.returncode != 0:
         report.warnings.append(
             f"git clone failed: {(proc.stderr or proc.stdout).strip()[:200]}"
@@ -677,7 +737,12 @@ def setup_project(
             )
     else:
         # No moai-adk installed: read-only port from a GitHub clone.
-        report.log("No moai-adk installation found; porting from GitHub clone (no init).")
+        report.log("No usable moai-adk installation found; porting from GitHub clone (no init).")
+        if kind == "v4":
+            report.warnings.append(
+                f"Only moai-adk v4 (Rust edition, {version}) was found. v4 has no `moai init` "
+                "and this setupter does not support it; v3 templates were ported instead."
+            )
         report.warnings.append(
             "moai-adk not installed: only skills/commands were ported from the repo; "
             "run `moai init` yourself later for .moai scaffolding."
